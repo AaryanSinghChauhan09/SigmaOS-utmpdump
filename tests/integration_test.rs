@@ -30,10 +30,10 @@ fn rec(
     b
 }
 
-fn write_utmp(records: &[Vec<u8>]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("utmpdump-test-{}", std::process::id()));
+fn write_utmp(name: &str, records: &[Vec<u8>]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("utmpdump-test-{}-{}", std::process::id(), name));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("test.utmp");
+    let path = dir.join(format!("{name}.utmp"));
     let mut f = std::fs::File::create(&path).unwrap();
     for r in records {
         f.write_all(r).unwrap();
@@ -44,16 +44,19 @@ fn write_utmp(records: &[Vec<u8>]) -> PathBuf {
 #[test]
 fn parses_record_fields() {
     // Arrange
-    let path = write_utmp(&[rec(
-        7,
-        4242,
-        "pts/3",
-        "ts/3",
-        "carol",
-        "host1",
-        1_700_000_000,
-        42,
-    )]);
+    let path = write_utmp(
+        "fields",
+        &[rec(
+            7,
+            4242,
+            "pts/3",
+            "ts/3",
+            "carol",
+            "host1",
+            1_700_000_000,
+            42,
+        )],
+    );
 
     // Act
     let recs = read_utmp(&path).unwrap();
@@ -73,7 +76,10 @@ fn parses_record_fields() {
 #[test]
 fn dump_line_matches_utmpdump_format() {
     // Arrange
-    let path = write_utmp(&[rec(2, 0, "~", "~~", "reboot", "6.1.0", 1_700_000_000, 0)]);
+    let path = write_utmp(
+        "fmt",
+        &[rec(2, 0, "~", "~~", "reboot", "6.1.0", 1_700_000_000, 0)],
+    );
 
     // Act
     let out = dump_file(&path).unwrap();
