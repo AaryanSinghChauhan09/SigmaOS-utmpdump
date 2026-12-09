@@ -1,0 +1,17 @@
+[component]
+name = "utmpdump"
+tier = 2
+stability = "scaffold"
+language = "rust"
+license = "GPL-3.0-or-later"
+description = "utmp binary dump/replay (util-linux utmpdump)"
+upstream = []
+
+[contract]
+provides = ["utmpdump"]
+depends_on = []
+
+[maturity]
+status = "Scaffold"
+test_evidence = "Compiles and passes AAA unit tests"
+next_milestone = "Hardware and runtime integration"
