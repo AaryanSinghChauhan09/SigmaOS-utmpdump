@@ -1,8 +1,8 @@
-//! utmpdump — thin CLI entry point.
+//! SigmaOS-utmpdump — thin CLI entry point.
 //!
 //! The library lives in `src/lib.rs`; this binary only wires argv/stdout.
 
-use utmpdump_lib::{Component, ComponentLifecycle};
+use sigmaos_utmpdump::{Component, ComponentLifecycle};
 
 fn main() {
     let mut component = Component::new();

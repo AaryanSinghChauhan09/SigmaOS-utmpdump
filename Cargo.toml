@@ -1,20 +1,24 @@
 [package]
-name = "utmpdump"
+name = "sigmaos-utmpdump"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SigmaOS Contributors"]
 description = "SigmaOS component: utmpdump"
-repository = "https://github.com/AaryanSinghChauhan09/utmpdump"
+repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-utmpdump"
 license = "GPL-3.0-or-later"
 keywords = ["sigmaos", "os", "systems"]
 categories = ["os"]
 publish = false
 
 [lib]
-name = "utmpdump_lib"
+name = "sigmaos_utmpdump"
 path = "src/lib.rs"
 crate-type = ["rlib"]
+
+[[bin]]
+name = "utmpdump"
+path = "src/main.rs"
 
 [dependencies]
 thiserror = "1.0"

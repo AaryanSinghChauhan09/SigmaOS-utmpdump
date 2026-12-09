@@ -1,5 +1,5 @@
 [component]
-name = "utmpdump"
+name = "SigmaOS-utmpdump"
 tier = 2
 stability = "scaffold"
 language = "rust"
