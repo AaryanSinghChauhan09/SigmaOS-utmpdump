@@ -11,12 +11,12 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Implementation:** Rust crate — 2 source file(s), ~246 LOC
 - **Language:** rust · **Maturity:** Scaffold
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** test: unique utmp fixture paths per test (2026-12-09)
-- **Working tree:** 2 uncommitted change(s)
+- **Last commit:** chore: fleet files (AGENTS/tools-sigmaos/status) + final fixes (2026-12-09)
+- **Working tree:** clean
 
 ## Connection status
 
-- **Origin:** https://github.com/AaryanSinghChauhan09/utmpdump.git
+- **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-utmpdump.git
 - **Unpushed commits:** 0
 - **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** `tools-sigmaos.sh` present
