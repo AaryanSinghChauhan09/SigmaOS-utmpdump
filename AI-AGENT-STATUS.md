@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-utmpdump
 - **Description:** utmp binary dump/replay (util-linux utmpdump)
-- **Implementation:** Rust crate — 2 source file(s), ~246 LOC
-- **Language:** rust · **Maturity:** Scaffold
+- **Implementation:** Rust crate — 2 source file(s), ~1232 LOC
+- **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** docs: add current working and connection status (2026-12-12)
+- **Last commit:** feat: full utmpdump parity — -r/--reverse, -f/--follow, -o/--output (2026-12-15)
 - **Working tree:** clean
 
 ## Connection status
