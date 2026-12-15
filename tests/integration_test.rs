@@ -4,6 +4,7 @@ use sigmaos_utmpdump::{dump_file, read_utmp, UTMP_RECORD_SIZE};
 use std::io::Write;
 use std::path::PathBuf;
 
+#[allow(clippy::too_many_arguments)]
 fn rec(
     ut_type: i16,
     pid: i32,
