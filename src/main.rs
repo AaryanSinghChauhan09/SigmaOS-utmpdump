@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! utmpdump — dump utmp(5) binary login records.
 
-use sigmaos_utmpdump::{parse_dump_line, UtmpRecord, UTMP_RECORD_SIZE};
+use sigmaos_utmpdump::{undump_chunk, UndumpLine, UtmpRecord, UTMP_RECORD_SIZE};
 use std::env;
-use std::fs::File;
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -27,8 +27,11 @@ For more details see utmpdump(1).
 
 const VERSION: &str = "utmpdump (sigmaos) 0.1.0\n";
 
+const TRY_HELP: &str = "Try 'utmpdump --help' for more information.\n";
+
 struct Cli {
-    file: PathBuf,
+    /// `None` means standard input (displayed as `/dev/stdin`).
+    file: Option<PathBuf>,
     follow: bool,
     reverse: bool,
     output: Option<PathBuf>,
@@ -58,17 +61,53 @@ fn cannot_open(path: &Path, e: &std::io::Error) -> ! {
     std::process::exit(1);
 }
 
+fn err_tryhelp(msg: &str) -> ! {
+    eprintln!("{}: {}", prog(), msg);
+    eprint!("{TRY_HELP}");
+    std::process::exit(1);
+}
+
+/// getopt_long long-option table, in declaration order.
+const LONGOPTS: [(&str, u8); 5] = [
+    ("follow", b'f'),
+    ("reverse", b'r'),
+    ("output", b'o'),
+    ("help", b'h'),
+    ("version", b'V'),
+];
+
+/// Resolve a `--name` argument (with optional `=value`) against the
+/// long-option table, allowing unambiguous abbreviations like getopt.
+fn resolve_long(arg: &str) -> Result<(u8, Option<String>), String> {
+    let full = format!("--{}", arg);
+    let (name, attached) = match arg.split_once('=') {
+        Some((n, v)) => (n, Some(v.to_string())),
+        None => (arg, None),
+    };
+    let mut hits: Vec<u8> = Vec::new();
+    for (lname, ch) in LONGOPTS.iter() {
+        if lname.starts_with(name) {
+            hits.push(*ch);
+        }
+    }
+    match hits.len() {
+        1 => Ok((hits[0], attached)),
+        0 => Err(format!("unrecognized option '{}'", full)),
+        _ => Err(format!("option '{}' is ambiguous", full)),
+    }
+}
+
 fn parse_args() -> Cli {
     let mut cli = Cli {
-        file: PathBuf::from("/var/run/utmp"),
+        file: None,
         follow: false,
         reverse: false,
         output: None,
     };
-    let mut have_file = false;
-    let mut options_done = false;
+    let mut operands: Vec<String> = Vec::new();
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
+    let mut options_done = false;
     while i < args.len() {
         let a = &args[i];
         if !options_done && a == "--" {
@@ -76,93 +115,93 @@ fn parse_args() -> Cli {
             i += 1;
             continue;
         }
-        if !options_done && a.starts_with('-') && a.len() > 1 {
-            match a.as_str() {
-                "-h" | "--help" => {
-                    print!("{USAGE}");
-                    std::process::exit(0);
-                }
-                "-V" | "--version" => {
-                    print!("{VERSION}");
-                    std::process::exit(0);
-                }
-                "-f" | "--follow" => cli.follow = true,
-                "-r" | "--reverse" => cli.reverse = true,
-                "-o" | "--output" => {
-                    i += 1;
-                    let v = args.get(i).unwrap_or_else(|| {
-                        eprintln!("{}: option requires an argument -- 'o'", prog());
-                        std::process::exit(1);
-                    });
-                    cli.output = Some(PathBuf::from(v));
-                }
-                s if s.starts_with("--output=") => {
-                    cli.output = Some(PathBuf::from(&s[9..]));
-                }
-                s if s.starts_with("-o") && s.len() > 2 => {
-                    cli.output = Some(PathBuf::from(&s[2..]));
-                }
-                s if s.starts_with("--") => {
-                    eprintln!("{}: unrecognized option '{}'", prog(), s);
-                    std::process::exit(1);
-                }
-                s => {
-                    // clustered short options: only -f/-r/-h/-V/-o exist;
-                    // -o consumes the remainder or the next argument.
-                    let mut chars = s[1..].chars().peekable();
-                    let mut bad = false;
-                    while let Some(c) = chars.next() {
-                        match c {
-                            'f' => cli.follow = true,
-                            'r' => cli.reverse = true,
-                            'h' => {
-                                print!("{USAGE}");
-                                std::process::exit(0);
-                            }
-                            'V' => {
-                                print!("{VERSION}");
-                                std::process::exit(0);
-                            }
-                            'o' => {
-                                let rest: String = chars.collect();
-                                if !rest.is_empty() {
-                                    cli.output = Some(PathBuf::from(rest));
-                                } else {
-                                    i += 1;
-                                    let v = args.get(i).unwrap_or_else(|| {
-                                        eprintln!("{}: option requires an argument -- 'o'", prog());
-                                        std::process::exit(1);
-                                    });
-                                    cli.output = Some(PathBuf::from(v));
+        if !options_done && a.starts_with("--") && a.len() > 2 {
+            match resolve_long(&a[2..]) {
+                Ok((ch, attached)) => match ch {
+                    b'f' => cli.follow = true,
+                    b'r' => cli.reverse = true,
+                    b'h' => {
+                        print!("{USAGE}");
+                        std::process::exit(0);
+                    }
+                    b'V' => {
+                        print!("{VERSION}");
+                        std::process::exit(0);
+                    }
+                    _ => {
+                        let v = match attached {
+                            Some(v) => v,
+                            None => {
+                                i += 1;
+                                match args.get(i) {
+                                    Some(v) => v.clone(),
+                                    None => err_tryhelp("option '--output' requires an argument"),
                                 }
-                                break;
                             }
-                            _ => {
-                                eprintln!("{}: invalid option -- '{}'", prog(), c);
-                                bad = true;
-                                break;
-                            }
-                        }
+                        };
+                        create_output(&v);
+                        cli.output = Some(PathBuf::from(v));
                     }
-                    if bad {
-                        std::process::exit(1);
+                },
+                Err(m) => err_tryhelp(&m),
+            }
+        } else if !options_done && a.starts_with('-') && a.len() > 1 {
+            // clustered short options from "fro:hV"
+            let bytes = a.as_bytes();
+            let mut j = 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'f' => cli.follow = true,
+                    b'r' => cli.reverse = true,
+                    b'h' => {
+                        print!("{USAGE}");
+                        std::process::exit(0);
+                    }
+                    b'V' => {
+                        print!("{VERSION}");
+                        std::process::exit(0);
+                    }
+                    b'o' => {
+                        // -o takes the rest of this arg or the next one
+                        let v = if j + 1 < bytes.len() {
+                            String::from_utf8_lossy(&bytes[j + 1..]).into_owned()
+                        } else {
+                            i += 1;
+                            match args.get(i) {
+                                Some(v) => v.clone(),
+                                None => err_tryhelp("option requires an argument -- 'o'"),
+                            }
+                        };
+                        create_output(&v);
+                        cli.output = Some(PathBuf::from(v));
+                        break;
+                    }
+                    c => {
+                        err_tryhelp(&format!("invalid option -- '{}'", c as char));
                     }
                 }
+                j += 1;
             }
         } else {
-            if !have_file {
-                cli.file = PathBuf::from(a);
-                have_file = true;
-            }
-            // additional operands are ignored, matching the reference
+            operands.push(a.clone());
         }
         i += 1;
+    }
+    if let Some(first) = operands.into_iter().next() {
+        cli.file = Some(PathBuf::from(first));
     }
     cli
 }
 
-/// Open the output destination (created/truncated up front, like the
-/// reference which opens `-o` before reading the input).
+/// The reference opens each `-o` target with `fopen(..., "w")` while
+/// parsing, so every `-o` truncates/creates its file immediately.
+fn create_output(path: &str) {
+    if let Err(e) = File::create(path) {
+        cannot_open(Path::new(path), &e);
+    }
+}
+
+/// Open the output destination.
 fn open_output(cli: &Cli) -> Box<dyn Write> {
     match &cli.output {
         Some(p) => match File::create(p) {
@@ -173,43 +212,71 @@ fn open_output(cli: &Cli) -> Box<dyn Write> {
     }
 }
 
-fn run_reverse(cli: &Cli, out: &mut dyn Write) -> u8 {
-    let mut f = match File::open(&cli.file) {
-        Ok(f) => f,
-        Err(e) => cannot_open(&cli.file, &e),
-    };
-    eprintln!("Utmp undump of {}", cli.file.display());
-    let mut bytes = Vec::new();
-    let _ = f.read_to_end(&mut bytes);
+/// `fgets(buf, 1023, in)` chunking over an in-memory buffer: each chunk
+/// ends at a newline (included) or after 1022 bytes, whichever first.
+fn fgets_chunks(data: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
     let mut start = 0usize;
-    // The reference prints `parse error: %s\n` where %s is the raw line
-    // including its newline when present (C string, NUL-truncated).
-    let handle = |raw_in: &[u8], terminated: bool, out: &mut dyn Write| {
-        let nul = raw_in.iter().position(|&b| b == 0).unwrap_or(raw_in.len());
-        let raw = &raw_in[..nul];
-        let text = String::from_utf8_lossy(raw);
-        match parse_dump_line(text.trim_end()) {
-            Ok(rec) => {
-                let _ = out.write_all(&rec);
-            }
-            Err(_) => {
-                eprint!("{}: parse error: ", prog());
-                let _ = std::io::stderr().write_all(raw);
-                if terminated {
-                    let _ = std::io::stderr().write_all(b"\n");
-                }
-                let _ = std::io::stderr().write_all(b"\n");
-            }
+    while start < data.len() {
+        let room = 1022usize.min(data.len() - start);
+        let mut len = room;
+        if let Some(rel) = data[start..start + room].iter().position(|&b| b == b'\n') {
+            len = rel + 1;
         }
-    };
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            handle(&bytes[start..i], true, &mut *out);
-            start = i + 1;
+        out.push(&data[start..start + len]);
+        start += len;
+    }
+    out
+}
+
+fn open_input(path: Option<&Path>) -> (Box<dyn Read + 'static>, String) {
+    match path {
+        Some(p) => match File::open(p) {
+            Ok(f) => (Box::new(f), p.display().to_string()),
+            Err(e) => cannot_open(p, &e),
+        },
+        None => {
+            // standard input, displayed as /dev/stdin
+            let f = File::open("/dev/stdin")
+                .or_else(|_| File::open("/proc/self/fd/0"))
+                .unwrap_or_else(|_| File::open("/dev/fd/0").expect("stdin"));
+            (Box::new(f), "/dev/stdin".to_string())
         }
     }
-    if start < bytes.len() {
-        handle(&bytes[start..], false, &mut *out);
+}
+
+fn run_reverse(cli: &Cli, out: &mut dyn Write) -> u8 {
+    let (mut reader, disp) = open_input(cli.file.as_deref());
+    eprintln!("Utmp undump of {}", disp);
+    let mut bytes = Vec::new();
+    let _ = reader.read_to_end(&mut bytes);
+    // Persistent 1024-byte line buffer: bytes past the NUL retain stale
+    // content, exactly like the reference's reused `linestart` buffer.
+    let mut linebuf = [0u8; 1024];
+    for chunk in fgets_chunks(&bytes) {
+        let n = chunk.len().min(1023);
+        linebuf[..n].copy_from_slice(&chunk[..n]);
+        linebuf[n] = 0;
+        let cend = linebuf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(linebuf.len());
+        match undump_chunk(&mut linebuf) {
+            UndumpLine::Record(rec) => {
+                let _ = out.write_all(&rec);
+            }
+            UndumpLine::ParseError => {
+                // warnx("parse error: %s\n"): %s keeps the trailing
+                // newline fgets stored, then warnx adds its own.
+                eprint!("{}: parse error: ", prog());
+                let _ = std::io::stderr().write_all(&linebuf[..cend]);
+                let _ = std::io::stderr().write_all(b"\n");
+            }
+            UndumpLine::Fatal => {
+                eprintln!("{}: Extraneous newline in file. Exiting.", prog());
+                return 1;
+            }
+        }
     }
     0
 }
@@ -225,33 +292,75 @@ fn emit_records(data: &[u8], out: &mut dyn Write) -> usize {
     whole
 }
 
-fn dump_records(path: &Path, out: &mut dyn Write, follow: bool) -> u8 {
-    let mut f = match File::open(path) {
-        Ok(f) => f,
-        Err(e) => cannot_open(path, &e),
-    };
-    eprintln!("Utmp dump of {}", path.display());
-    let mut pending: Vec<u8> = Vec::new();
-    loop {
-        let mut buf = Vec::new();
-        let _ = f.read_to_end(&mut buf);
-        pending.extend_from_slice(&buf);
-        let whole = emit_records(&pending, &mut *out);
-        pending.drain(..whole);
-        if !follow {
-            return 0;
+/// `dump()`: read complete records; a trailing partial record is consumed
+/// but never printed (fread semantics), matching the reference.
+fn dump_records(path: Option<&Path>, disp: &str, out: &mut dyn Write, follow: bool) -> u8 {
+    let (mut reader, _) = open_input(path);
+    eprintln!("Utmp dump of {}", disp);
+    if follow {
+        // Only meaningful for seekable files; stdin follow was rejected.
+        if let Some(p) = path {
+            if let Ok(mut f) = File::open(p) {
+                // fseek(in, -10 * sizeof(ut), SEEK_END), failure ignored
+                let _ = f.seek(SeekFrom::End(-((10 * UTMP_RECORD_SIZE) as i64)));
+                let mut buf = Vec::new();
+                let _ = f.read_to_end(&mut buf);
+                emit_records(&buf, &mut *out);
+                drop(f);
+                return follow_poll(p, out);
+            }
         }
+    }
+    let mut buf = Vec::new();
+    let _ = reader.read_to_end(&mut buf);
+    emit_records(&buf, &mut *out);
+    0
+}
+
+/// Event-driven equivalent of the reference's inotify/`roll_file` loop:
+/// poll the file size; on change, dump the complete records in the new
+/// region and advance the offset to the new end (partial tails are
+/// consumed and dropped, like `fread` does).
+fn follow_poll(path: &Path, out: &mut dyn Write) -> u8 {
+    let mut off = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    loop {
         std::thread::sleep(Duration::from_secs(1));
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        let size = meta.len();
+        if size == off {
+            continue;
+        }
+        if size > off {
+            if let Ok(mut f) = File::open(path) {
+                let _ = f.seek(SeekFrom::Start(off));
+                let mut buf = Vec::new();
+                let _ = f.read_to_end(&mut buf);
+                emit_records(&buf, &mut *out);
+            }
+        }
+        // truncation or growth: offset becomes the new size either way
+        off = size;
     }
 }
 
 fn main() -> ExitCode {
     let cli = parse_args();
+    if cli.follow && cli.file.is_none() {
+        eprintln!("{}: following standard input is unsupported", prog());
+        return ExitCode::from(1);
+    }
     let mut out = open_output(&cli);
     let rc = if cli.reverse {
         run_reverse(&cli, &mut *out)
     } else {
-        dump_records(&cli.file, &mut *out, cli.follow)
+        let disp = cli
+            .file
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "/dev/stdin".to_string());
+        dump_records(cli.file.as_deref(), &disp, &mut *out, cli.follow)
     };
     ExitCode::from(rc)
 }

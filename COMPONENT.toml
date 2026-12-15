@@ -1,7 +1,7 @@
 [component]
 name = "SigmaOS-utmpdump"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "utmp binary dump/replay (util-linux utmpdump)"
@@ -12,6 +12,6 @@ provides = ["utmpdump"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Implemented"
+test_evidence = "cargo test (9 AAA integration tests); byte-identical differential vs reference utmpdump across dump/-r/-o/-f option surface, getopt_long emulation, and fuzzed inputs"
+next_milestone = "Follow-mode soak testing on live utmp growth"

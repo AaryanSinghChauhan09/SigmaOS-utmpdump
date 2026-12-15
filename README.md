@@ -2,11 +2,34 @@
 
 utmp binary dump/replay (util-linux utmpdump)
 
+Reads UTMP/WTMP login-record files and dumps them in the raw
+`utmpdump` text format, or replays that format back into binary
+records (`-r`).
+
 - **Category:** system
 - **Engine:** utmpdump
 - **Tier:** 2
 - **Language:** Rust
 - **Provides:** utmpdump
+
+## Usage
+
+```sh
+utmpdump [options] [filename]
+```
+
+Options (mirroring the reference `utmpdump`):
+
+- `-f, --follow` — output appended data as the file grows
+- `-r, --reverse` — write back dumped data into utmp file
+- `-o, --output <file>` — write to file instead of standard output
+- `-h, --help` — display this help
+- `-V, --version` — display version
+
+With no filename, input is read from standard input. Output is
+byte-identical to the reference implementation where applicable,
+including `-r` line parsing (bracket tokens, `inet_pton` address
+rules, and `strptime`-compatible timestamp handling).
 
 Part of the [SigmaOS](https://github.com/AaryanSinghChauhan09/SigmaOS)
 multi-repository component ecosystem.
@@ -16,6 +39,8 @@ multi-repository component ecosystem.
 ```sh
 cargo build
 cargo test
+cargo clippy -- -D warnings
+cargo fmt --check
 ```
 
 ## Contract

@@ -110,3 +110,106 @@ fn ignores_trailing_partial_record() {
     // Assert
     assert!(recs.is_empty());
 }
+
+fn linebuf(line: &str) -> [u8; 1024] {
+    let mut b = [0u8; 1024];
+    b[..line.len()].copy_from_slice(line.as_bytes());
+    b
+}
+
+#[test]
+fn undump_valid_line_produces_record() {
+    // Arrange
+    let line = "[7] [01835] [:0  ] [carol   ] [pts/3       ] [host1              ] [1.2.3.4] [2023-11-14T22:13:20]\n";
+
+    // Act
+    let out = sigmaos_utmpdump::undump_chunk(&mut linebuf(line));
+
+    // Assert
+    let sigmaos_utmpdump::UndumpLine::Record(rec) = out else {
+        panic!("expected record");
+    };
+    assert_eq!(rec.len(), UTMP_RECORD_SIZE);
+    assert_eq!(&rec[0..2], &7i16.to_le_bytes());
+    assert_eq!(&rec[4..8], &1835i32.to_le_bytes());
+    assert_eq!(&rec[8..14], b"pts/3\0");
+    assert_eq!(&rec[40..44], b":0  ");
+    assert_eq!(&rec[44..49], b"carol");
+    assert_eq!(&rec[76..81], b"host1");
+    assert_eq!(&rec[340..344], &1_700_000_000i32.to_le_bytes());
+    assert_eq!(&rec[344..348], &0i32.to_le_bytes());
+    assert_eq!(&rec[348..352], &[1, 2, 3, 4]);
+}
+
+#[test]
+fn undump_rejects_ipv4_with_leading_zeros() {
+    // Arrange — inet_pton refuses octets like "01"
+    let line = "[7] [01835] [:0  ] [u       ] [l           ] [h                   ] [01.2.3.4] [2023-11-14T22:13:20]\n";
+
+    // Act
+    let out = sigmaos_utmpdump::undump_chunk(&mut linebuf(line));
+
+    // Assert — record parses but address stays zeroed
+    let sigmaos_utmpdump::UndumpLine::Record(rec) = out else {
+        panic!("expected record");
+    };
+    assert_eq!(&rec[348..364], &[0u8; 16]);
+}
+
+#[test]
+fn undump_parses_ipv6_address() {
+    // Arrange
+    let line = "[7] [01835] [:0  ] [u       ] [l           ] [h                   ] [::1] [2023-11-14T22:13:20]\n";
+
+    // Act
+    let out = sigmaos_utmpdump::undump_chunk(&mut linebuf(line));
+
+    // Assert
+    let sigmaos_utmpdump::UndumpLine::Record(rec) = out else {
+        panic!("expected record");
+    };
+    let mut want = [0u8; 16];
+    want[15] = 1;
+    assert_eq!(&rec[348..364], &want);
+}
+
+#[test]
+fn undump_bad_prefix_is_parse_error() {
+    // Arrange
+    let line = "garbage line without brackets\n";
+
+    // Act
+    let out = sigmaos_utmpdump::undump_chunk(&mut linebuf(line));
+
+    // Assert
+    assert!(matches!(out, sigmaos_utmpdump::UndumpLine::ParseError));
+}
+
+#[test]
+fn undump_missing_field_is_fatal() {
+    // Arrange — valid prefix but truncated after the third token
+    let line = "[7] [01835] [:0  ] [u       ] [l           ] [h                   ] [1.2.3.4]\n";
+
+    // Act
+    let out = sigmaos_utmpdump::undump_chunk(&mut linebuf(line));
+
+    // Assert
+    assert!(matches!(out, sigmaos_utmpdump::UndumpLine::Fatal));
+}
+
+#[test]
+fn undump_timestamp_out_of_range_normalizes() {
+    // Arrange — strptime accepts T25:00:00; timegm rolls it into the next day
+    let line = "[7] [01835] [:0  ] [u       ] [l           ] [h                   ] [1.2.3.4] [2023-11-14T25:00:00]\n";
+
+    // Act
+    let out = sigmaos_utmpdump::undump_chunk(&mut linebuf(line));
+
+    // Assert — hour 25 fails %H; strptime keeps the parsed date and
+    // leaves h/m/s zeroed, so timegm yields 2023-11-14T00:00:00Z
+    let sigmaos_utmpdump::UndumpLine::Record(rec) = out else {
+        panic!("expected record");
+    };
+    let sec = i32::from_le_bytes(rec[340..344].try_into().unwrap());
+    assert_eq!(sec, 1_699_920_000);
+}

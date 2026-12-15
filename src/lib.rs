@@ -2,7 +2,8 @@
 //!
 //! Reads utmp-format records (384 bytes each on LP64) and prints them in
 //! the bracketed column format used by utmpdump: type, pid, id, user,
-//! line, host, address, timestamp.
+//! line, host, address, timestamp. `-r` mode parses that text format
+//! back into binary records with the same semantics as the reference.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -55,11 +56,27 @@ pub struct UtmpRecord {
     pub tv_usec: i32,
     /// IPv6/IPv4 address words (network order).
     pub addr_v6: [i32; 4],
+    /// Original 384-byte record, kept for byte-faithful rendering.
+    raw: Vec<u8>,
 }
 
 fn cstr(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// `xcleanse`: replace non-printable bytes, `[` and `]` with `?`.
+fn cleanse(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .iter()
+        .map(|&b| {
+            if !(0x20..=0x7e).contains(&b) || b == b'[' || b == b']' {
+                b'?'
+            } else {
+                b
+            }
+        })
+        .collect()
 }
 
 fn pad4(id: &str) -> String {
@@ -92,6 +109,7 @@ impl UtmpRecord {
             tv_sec: i32at(340),
             tv_usec: i32at(344),
             addr_v6: [i32at(348), i32at(352), i32at(356), i32at(360)],
+            raw: buf[..UTMP_RECORD_SIZE].to_vec(),
         })
     }
 
@@ -111,29 +129,38 @@ impl UtmpRecord {
 
     /// RFC-3339-ish timestamp `YYYY-MM-DDTHH:MM:SS,ffffff+00:00`.
     pub fn timestamp(&self) -> String {
-        let (y, mo, d, h, mi, s) = civil_from_unix(self.tv_sec.max(0) as i64);
+        let (y, mo, d, h, mi, s) = civil_from_unix(self.tv_sec as i64);
         format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02},{:06}+00:00",
-            y,
-            mo,
-            d,
-            h,
-            mi,
-            s,
-            self.tv_usec.max(0)
+            y, mo, d, h, mi, s, self.tv_usec
         )
     }
 
     /// One-line utmpdump record format.
     pub fn dump_line(&self) -> String {
+        let raw = &self.raw;
+        let field = |off: usize, len: usize| -> Vec<u8> {
+            let end = raw[off..off + len]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(len);
+            cleanse(&raw[off..off + end])
+        };
+        let id = field(40, 4);
+        let user = field(44, 32);
+        let line = field(8, 32);
+        let host = field(76, 256);
+        let trunc = |v: &[u8], n: usize| -> String {
+            String::from_utf8_lossy(&v[..v.len().min(n)]).into_owned()
+        };
         format!(
             "[{}] [{:05}] [{:<4}] [{:<8}] [{:<12}] [{:<20}] [{:<15}] [{}]",
             self.ut_type,
             self.pid,
-            pad4(&self.id),
-            self.user,
-            self.line,
-            self.host,
+            pad4(&trunc(&id, 4)),
+            trunc(&user, 32),
+            trunc(&line, 32),
+            trunc(&host, 256),
             self.addr_display(),
             self.timestamp()
         )
@@ -225,7 +252,7 @@ fn in6_ntop(w: &[i32; 4]) -> String {
     parts.join(":")
 }
 
-/// Days-from-civil (Howard Hinnant) → unix seconds for a civil date.
+/// Days-from-civil (Howard Hinnant) → unix day number for `y-m-d`.
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -236,118 +263,578 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// Parse `YYYY-MM-DDTHH:MM:SS,ffffff+HH:MM` (the utmpdump timestamp
-/// column) into `(tv_sec, tv_usec)`. Returns `None` on malformed input.
-fn parse_timestamp(s: &str) -> Option<(i64, i64)> {
-    let b = s.as_bytes();
-    if b.len() < 25 {
+/// Result of parsing one `-r` input line, mirroring the reference
+/// `undump()` loop: a record, a per-line parse error, or the fatal
+/// "extraneous newline" condition.
+#[derive(Debug)]
+pub enum UndumpLine {
+    /// A complete 384-byte utmp record.
+    Record(Vec<u8>),
+    /// `utmpdump: parse error: <line>` — reported, processing continues.
+    ParseError,
+    /// `utmpdump: Extraneous newline in file. Exiting.` — fatal.
+    Fatal,
+}
+
+/// C-locale `isspace`.
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// `get_number(from, to, n)` from the C library `strptime`: skip leading
+/// whitespace, require a digit, then consume up to `n` digits but stop
+/// before a digit that could push `val * 10` past `to`. Returns `None`
+/// when the value ends up outside `[from, to]` or no digit is present.
+/// `pos` is advanced past the consumed digits on success.
+fn strp_number(s: &[u8], pos: &mut usize, from: i64, to: i64, n: usize) -> Option<i64> {
+    while *pos < s.len() && is_space(s[*pos]) {
+        *pos += 1;
+    }
+    if *pos >= s.len() || !s[*pos].is_ascii_digit() {
         return None;
     }
-    let num = |a: usize, n: usize| -> Option<i64> {
-        let mut v: i64 = 0;
-        for &c in &b[a..a + n] {
-            if !c.is_ascii_digit() {
+    let mut val: i64 = 0;
+    let mut left = n;
+    loop {
+        val = val * 10 + (s[*pos] - b'0') as i64;
+        *pos += 1;
+        left -= 1;
+        if !(left > 0 && val * 10 <= to && *pos < s.len() && s[*pos].is_ascii_digit()) {
+            break;
+        }
+    }
+    if val < from || val > to {
+        return None;
+    }
+    Some(val)
+}
+
+/// `match_string`: case-insensitive prefix match of a full locale name.
+/// Returns the position past the match on success.
+fn match_name(s: &[u8], pos: usize, name: &[u8]) -> Option<usize> {
+    let end = pos + name.len();
+    if end > s.len() {
+        return None;
+    }
+    let ok = s[pos..end]
+        .iter()
+        .zip(name.iter())
+        .all(|(&a, &b)| a.eq_ignore_ascii_case(&b));
+    ok.then_some(end)
+}
+
+const WEEKDAYS: [&[u8]; 7] = [
+    b"Sunday",
+    b"Monday",
+    b"Tuesday",
+    b"Wednesday",
+    b"Thursday",
+    b"Friday",
+    b"Saturday",
+];
+const AB_WEEKDAYS: [&[u8]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
+const MONTHS: [&[u8]; 12] = [
+    b"January",
+    b"February",
+    b"March",
+    b"April",
+    b"May",
+    b"June",
+    b"July",
+    b"August",
+    b"September",
+    b"October",
+    b"November",
+    b"December",
+];
+const AB_MONTHS: [&[u8]; 12] = [
+    b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
+];
+
+/// Longest-match weekday/month name lookup (`%a`/`%A`, `%b`/`%B`/`%h`).
+fn match_day_or_month(
+    s: &[u8],
+    pos: usize,
+    full: &[&[u8]],
+    abbr: &[&[u8]],
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for (i, name) in full.iter().enumerate() {
+        for cand in [*name, abbr[i]] {
+            if let Some(end) = match_name(s, pos, cand) {
+                if best.map_or(true, |(b, _)| end > b) {
+                    best = Some((end, i));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// `struct tm` fields that `timegm` consumes (`tm_year` is years since
+/// 1900, `tm_mon` is 0-based).
+#[derive(Default)]
+struct Tm {
+    year: i64,
+    mon: i64,
+    mday: i64,
+    hour: i64,
+    min: i64,
+    sec: i64,
+}
+
+/// One `%H:%M:%S` step shared by `%T` and the ISO format.
+fn strp_hms(s: &[u8], pos: &mut usize, tm: &mut Tm) -> bool {
+    let Some(h) = strp_number(s, pos, 0, 23, 2) else {
+        return false;
+    };
+    tm.hour = h;
+    if *pos >= s.len() || s[*pos] != b':' {
+        return false;
+    }
+    *pos += 1;
+    let Some(m) = strp_number(s, pos, 0, 59, 2) else {
+        return false;
+    };
+    tm.min = m;
+    if *pos >= s.len() || s[*pos] != b':' {
+        return false;
+    }
+    *pos += 1;
+    let Some(sec) = strp_number(s, pos, 0, 61, 2) else {
+        return false;
+    };
+    tm.sec = sec;
+    true
+}
+
+/// `strptime(s, "%Y-%m-%dT%H:%M:%S", &tm)` — assignments accumulate until
+/// the first failure, exactly like the C original (return value ignored).
+fn strp_iso(s: &[u8], tm: &mut Tm) {
+    let mut pos = 0usize;
+    macro_rules! conv {
+        ($e:expr) => {
+            match $e {
+                Some(v) => v,
+                None => return,
+            }
+        };
+    }
+    tm.year = conv!(strp_number(s, &mut pos, 0, 9999, 4)) - 1900;
+    if pos >= s.len() || s[pos] != b'-' {
+        return;
+    }
+    pos += 1;
+    tm.mon = conv!(strp_number(s, &mut pos, 1, 12, 2)) - 1;
+    if pos >= s.len() || s[pos] != b'-' {
+        return;
+    }
+    pos += 1;
+    tm.mday = conv!(strp_number(s, &mut pos, 1, 31, 2));
+    if pos >= s.len() || s[pos] != b'T' {
+        return;
+    }
+    pos += 1;
+    strp_hms(s, &mut pos, tm);
+}
+
+/// `strptime(s, "%a %b %d %T %Y", &tm)` for legacy dump timestamps.
+fn strp_legacy(s: &[u8], tm: &mut Tm) {
+    let mut pos = 0usize;
+    let skip_ws = |pos: &mut usize| {
+        while *pos < s.len() && is_space(s[*pos]) {
+            *pos += 1;
+        }
+    };
+    macro_rules! conv {
+        ($e:expr) => {
+            match $e {
+                Some(v) => v,
+                None => return,
+            }
+        };
+    }
+    skip_ws(&mut pos);
+    let Some((end, _)) = match_day_or_month(s, pos, &WEEKDAYS, &AB_WEEKDAYS) else {
+        return;
+    };
+    pos = end;
+    skip_ws(&mut pos);
+    let Some((end, mon)) = match_day_or_month(s, pos, &MONTHS, &AB_MONTHS) else {
+        return;
+    };
+    pos = end;
+    tm.mon = mon as i64;
+    skip_ws(&mut pos);
+    tm.mday = conv!(strp_number(s, &mut pos, 1, 31, 2));
+    skip_ws(&mut pos);
+    if !strp_hms(s, &mut pos, tm) {
+        return;
+    }
+    skip_ws(&mut pos);
+    tm.year = conv!(strp_number(s, &mut pos, 0, 9999, 4)) - 1900;
+}
+
+/// `timegm(3)` on the parsed `struct tm`: proleptic-Gregorian epoch with
+/// full normalization of out-of-range fields.
+fn timegm_u(tm: &Tm) -> i64 {
+    let y = tm.year + 1900;
+    let mon = tm.mon + 1;
+    let yy = y + (mon - 1).div_euclid(12);
+    let mm = (mon - 1).rem_euclid(12) + 1;
+    let days = days_from_civil(yy, mm as u32, 1) + (tm.mday - 1);
+    days * 86400 + tm.hour * 3600 + tm.min * 60 + tm.sec
+}
+
+/// `strtotime()`: ISO or legacy `strptime` into a zeroed `struct tm`,
+/// then `timegm`. The DST flag is irrelevant to `timegm`.
+fn strtotime(s: &[u8]) -> i64 {
+    if s.is_empty() || s[0] == b' ' {
+        return 0;
+    }
+    let mut tm = Tm::default();
+    if s[0].is_ascii_digit() {
+        strp_iso(s, &mut tm);
+    } else {
+        strp_legacy(s, &mut tm);
+    }
+    timegm_u(&tm)
+}
+
+/// `strtousec()`: `strtol` on the digits after the first comma.
+fn strtousec(s: &[u8]) -> i64 {
+    let Some(comma) = s.iter().position(|&b| b == b',') else {
+        return 0;
+    };
+    let mut pos = comma + 1;
+    while pos < s.len() && is_space(s[pos]) {
+        pos += 1;
+    }
+    let mut neg = false;
+    if pos < s.len() && (s[pos] == b'+' || s[pos] == b'-') {
+        neg = s[pos] == b'-';
+        pos += 1;
+    }
+    let digit_start = pos;
+    let mut val: i128 = 0;
+    let mut overflow = false;
+    while pos < s.len() && s[pos].is_ascii_digit() {
+        val = val * 10 + (s[pos] - b'0') as i128;
+        if val > i64::MAX as i128 + 1 {
+            overflow = true;
+        }
+        pos += 1;
+    }
+    if overflow || pos == digit_start {
+        return 0;
+    }
+    if neg {
+        val = -val;
+    }
+    val as i64
+}
+
+/// `inet_pton(AF_INET)`: strict dotted-quad, four decimal octets.
+fn inet_pton4(s: &[u8]) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut pos = 0usize;
+    for (part, octet) in out.iter_mut().enumerate() {
+        let start = pos;
+        let mut val: u32 = 0;
+        while pos < s.len() && s[pos].is_ascii_digit() {
+            val = val * 10 + (s[pos] - b'0') as u32;
+            pos += 1;
+        }
+        // inet_pton rejects octets with leading zeros ("0" itself ok)
+        // and anything wider than three digits.
+        if pos == start || pos - start > 3 || val > 255 || (pos - start > 1 && s[start] == b'0') {
+            return None;
+        }
+        *octet = val as u8;
+        if part < 3 {
+            if pos >= s.len() || s[pos] != b'.' {
                 return None;
             }
-            v = v * 10 + (c - b'0') as i64;
+            pos += 1;
         }
-        Some(v)
-    };
-    if b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-        || b[19] != b','
-    {
+    }
+    (pos == s.len()).then_some(out)
+}
+
+fn hex_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+/// Parse a `:`-separated group list (no `::` inside) into 16-bit words.
+/// A trailing IPv4 dotted-quad counts as two words and must be last.
+fn v6_groups(s: &[u8]) -> Option<Vec<u16>> {
+    let mut words = Vec::new();
+    if s.is_empty() {
+        return Some(words);
+    }
+    let mut pos = 0usize;
+    loop {
+        // one group: 1-4 hex digits, possibly an IPv4 tail
+        let gstart = pos;
+        let mut val: u32 = 0;
+        let mut nd = 0usize;
+        while pos < s.len() && nd < 4 {
+            match hex_val(s[pos]) {
+                Some(d) => {
+                    val = val * 16 + d;
+                    pos += 1;
+                    nd += 1;
+                }
+                None => break,
+            }
+        }
+        if nd == 0 {
+            return None;
+        }
+        if pos < s.len() && hex_val(s[pos]).is_some() {
+            return None; // more than 4 hex digits
+        }
+        if pos < s.len() && s[pos] == b'.' {
+            // IPv4 tail: reparse from group start to end of string
+            let v4 = inet_pton4(&s[gstart..])?;
+            words.push(u16::from_be_bytes([v4[0], v4[1]]));
+            words.push(u16::from_be_bytes([v4[2], v4[3]]));
+            return Some(words);
+        }
+        words.push(val as u16);
+        if pos == s.len() {
+            return Some(words);
+        }
+        if s[pos] != b':' {
+            return None;
+        }
+        pos += 1;
+        if pos == s.len() {
+            return None; // trailing single ':'
+        }
+    }
+}
+
+/// `inet_pton(AF_INET6)`: full RFC 4291 parser with `::` compression.
+fn inet_pton6(s: &[u8]) -> Option<[u8; 16]> {
+    if s.is_empty() {
         return None;
     }
-    let (y, mo, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
-    let (h, mi, sec) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
-    // microseconds: digits after ',' up to 6
-    let mut usec: i64 = 0;
-    let mut digits = 0;
-    let mut i = 20;
-    while i < b.len() && b[i].is_ascii_digit() {
-        if digits < 6 {
-            usec = usec * 10 + (b[i] - b'0') as i64;
+    // locate the single allowed "::"
+    let mut dc: Option<usize> = None;
+    let mut i = 0usize;
+    while i + 1 < s.len() {
+        if s[i] == b':' && s[i + 1] == b':' {
+            if dc.is_some() {
+                return None;
+            }
+            dc = Some(i);
+            i += 2;
+        } else {
+            i += 1;
         }
-        digits += 1;
+    }
+    let assemble = |words: &[u16]| {
+        let mut out = [0u8; 16];
+        for (k, w) in words.iter().enumerate() {
+            out[2 * k..2 * k + 2].copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    };
+    match dc {
+        None => {
+            let words = v6_groups(s)?;
+            (words.len() == 8).then(|| assemble(&words))
+        }
+        Some(p) => {
+            let head = v6_groups(&s[..p])?;
+            let tail = v6_groups(&s[p + 2..])?;
+            if head.len() + tail.len() > 8 {
+                return None;
+            }
+            let zeros = 8 - head.len() - tail.len();
+            let mut words = head;
+            words.extend(std::iter::repeat(0u16).take(zeros));
+            words.extend(tail);
+            Some(assemble(&words))
+        }
+    }
+}
+
+/// `gettok()`: find `[...]` at or after `pos` in the persistent 1024-byte
+/// line buffer (searching up to the next NUL), truncate the token at the
+/// first space when `eatspace`, and return `(content_start, content_end,
+/// next_pos)`. `None` is the fatal "extraneous newline" case.
+fn gettok(buf: &[u8; 1024], pos: usize, eatspace: bool) -> Option<(usize, usize, usize)> {
+    // strchr(buf + pos, '[')
+    let mut i = pos;
+    loop {
+        if i >= buf.len() || buf[i] == 0 {
+            return None;
+        }
+        if buf[i] == b'[' {
+            break;
+        }
         i += 1;
     }
-    while digits < 6 {
-        usec *= 10;
-        digits += 1;
+    let content_start = i + 1;
+    // strchr(content, ']')
+    let mut j = content_start;
+    loop {
+        if j >= buf.len() || buf[j] == 0 {
+            return None;
+        }
+        if buf[j] == b']' {
+            break;
+        }
+        j += 1;
     }
-    // timezone: +HH:MM or -HH:MM at position i
-    let mut tz: i64 = 0;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-        let sign = if b[i] == b'-' { -1 } else { 1 };
-        if i + 6 <= b.len() && b[i + 3] == b':' {
-            let th = num(i + 1, 2)?;
-            let tm = num(i + 4, 2)?;
-            tz = sign * (th * 3600 + tm * 60);
+    let mut cend = j;
+    if eatspace {
+        if let Some(k) = buf[content_start..j].iter().position(|&b| b == b' ') {
+            cend = content_start + k;
         }
     }
-    let days = days_from_civil(y, mo as u32, d as u32);
-    let unix = days * 86400 + h * 3600 + mi * 60 + sec - tz;
-    Some((unix, usec))
+    Some((content_start, cend, j + 1))
 }
 
-/// Extract the eight `[...]` fields of a dump line.
-fn bracket_fields(line: &str) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut rest = line.trim_end();
-    while let Some(stripped) = rest.strip_prefix('[') {
-        let end = stripped.find(']')?;
-        out.push(stripped[..end].to_string());
-        rest = stripped[end + 1..].trim_start();
+/// `sscanf(line, "[%hd] [%d] [%4c] ", ...)` prefix match. `line` is the
+/// C string at the start of the line buffer. Returns the parsed values.
+fn scan_prefix(s: &[u8]) -> Option<(i16, i32, [u8; 4])> {
+    let mut pos = 0usize;
+    let ws = |pos: &mut usize| {
+        while *pos < s.len() && is_space(s[*pos]) {
+            *pos += 1;
+        }
+    };
+    // scanf integer: skip ws, optional sign, one or more digits. The
+    // value saturates like `strtol` before the narrowing cast.
+    let num = |pos: &mut usize| -> Option<i64> {
+        ws(pos);
+        let mut p = *pos;
+        let mut neg = false;
+        if p < s.len() && (s[p] == b'+' || s[p] == b'-') {
+            neg = s[p] == b'-';
+            p += 1;
+        }
+        let start = p;
+        let mut v: i128 = 0;
+        while p < s.len() && s[p].is_ascii_digit() {
+            v = v * 10 + (s[p] - b'0') as i128;
+            if v > i64::MAX as i128 + 1 {
+                v = i64::MAX as i128 + 1;
+            }
+            p += 1;
+        }
+        if p == start {
+            return None;
+        }
+        *pos = p;
+        let v = if neg { -v } else { v };
+        Some(v.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+    };
+    if pos >= s.len() || s[pos] != b'[' {
+        return None;
     }
-    if rest.is_empty() && out.len() == 8 {
-        Some(out)
-    } else {
-        None
+    pos += 1;
+    let hd = num(&mut pos)? as i16;
+    ws(&mut pos);
+    if pos >= s.len() || s[pos] != b']' {
+        return None;
     }
+    pos += 1;
+    ws(&mut pos);
+    if pos >= s.len() || s[pos] != b'[' {
+        return None;
+    }
+    pos += 1;
+    let pid = num(&mut pos)? as i32;
+    ws(&mut pos);
+    if pos >= s.len() || s[pos] != b']' {
+        return None;
+    }
+    pos += 1;
+    ws(&mut pos);
+    if pos >= s.len() || s[pos] != b'[' {
+        return None;
+    }
+    pos += 1;
+    // %4c: exactly four characters, no whitespace skip, no terminator.
+    if pos + 4 > s.len() {
+        return None;
+    }
+    let mut id = [0u8; 4];
+    id.copy_from_slice(&s[pos..pos + 4]);
+    Some((hd, pid, id))
 }
 
-/// Copy `s` into `dst` as a NUL-terminated fixed-width field.
-fn write_field(dst: &mut [u8], s: &str) {
-    let bytes = s.as_bytes();
-    let n = bytes.len().min(dst.len());
-    dst[..n].copy_from_slice(&bytes[..n]);
-    for b in &mut dst[n..] {
-        *b = 0;
-    }
-}
-
-/// Parse one utmpdump text line back into a 384-byte utmp record
-/// (`-r/--reverse`). Only the fields the dump format carries are
-/// restored; session/exit-status/address are zeroed, matching the
-/// reference. Returns the offending line text on parse failure.
-pub fn parse_dump_line(line: &str) -> Result<Vec<u8>, String> {
-    let f = bracket_fields(line).ok_or_else(|| line.to_string())?;
-    let bad = || line.to_string();
-    let ut_type: i16 = f[0].trim().parse().map_err(|_| bad())?;
-    let pid: i32 = f[1].trim().parse().map_err(|_| bad())?;
+/// Parse one `fgets`-sized chunk of undump input held in the persistent
+/// 1024-byte line buffer (NUL-terminated by the caller). Mirrors the
+/// reference `undump()` loop body.
+pub fn undump_chunk(linebuf: &mut [u8; 1024]) -> UndumpLine {
+    let end0 = linebuf
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(linebuf.len());
+    let (ut_type, pid, id) = match scan_prefix(&linebuf[..end0]) {
+        Some(v) => v,
+        None => return UndumpLine::ParseError,
+    };
     let mut rec = [0u8; UTMP_RECORD_SIZE];
     rec[0..2].copy_from_slice(&ut_type.to_le_bytes());
     rec[4..8].copy_from_slice(&pid.to_le_bytes());
-    // ut_id is exactly 4 bytes; the dump column is space-padded and the
-    // reference copies it verbatim (spaces, not NULs).
-    let mut idbuf = [b' '; 4];
-    let idb = f[2].as_bytes();
-    let n = idb.len().min(4);
-    idbuf[..n].copy_from_slice(&idb[..n]);
-    rec[40..44].copy_from_slice(&idbuf);
-    write_field(&mut rec[8..40], f[4].trim_end()); // ut_line
-    write_field(&mut rec[44..76], f[3].trim_end()); // ut_user
-    write_field(&mut rec[76..332], f[5].trim_end()); // ut_host
-                                                     // ut_exit, ut_session and ut_addr_v6 stay zeroed.
-    if let Some((sec, usec)) = parse_timestamp(f[7].trim()) {
-        rec[340..344].copy_from_slice(&(sec as i32).to_le_bytes());
-        rec[344..348].copy_from_slice(&(usec as i32).to_le_bytes());
+    rec[40..44].copy_from_slice(&id);
+    let mut pos = 19usize; // the reference blindly skips 19 bytes
+    let mut fields: [(usize, usize); 5] = [(0, 0); 5];
+    for (k, eat) in [true, true, true, true, false].iter().enumerate() {
+        match gettok(linebuf, pos, *eat) {
+            Some((cs, ce, np)) => {
+                fields[k] = (cs, ce);
+                pos = np;
+            }
+            None => return UndumpLine::Fatal,
+        }
     }
-    Ok(rec.to_vec())
+    let copy = |rec: &mut [u8], off: usize, len: usize, cs: usize, ce: usize, buf: &[u8; 1024]| {
+        let n = (ce - cs).min(len);
+        rec[off..off + n].copy_from_slice(&buf[cs..cs + n]);
+    };
+    // ut_user, ut_line, ut_host, s_addr, s_time
+    copy(&mut rec, 44, 32, fields[0].0, fields[0].1, linebuf);
+    copy(&mut rec, 8, 32, fields[1].0, fields[1].1, linebuf);
+    copy(&mut rec, 76, 256, fields[2].0, fields[2].1, linebuf);
+    let mut s_addr = [0u8; 47];
+    let an = (fields[3].1 - fields[3].0).min(46);
+    s_addr[..an].copy_from_slice(&linebuf[fields[3].0..fields[3].0 + an]);
+    let mut s_time = [0u8; 29];
+    let tn = (fields[4].1 - fields[4].0).min(28);
+    s_time[..tn].copy_from_slice(&linebuf[fields[4].0..fields[4].0 + tn]);
+    // inet_pton into ut_addr_v6
+    let addr_bytes = &s_addr[..s_addr.iter().position(|&b| b == 0).unwrap_or(s_addr.len())];
+    let parsed: Option<[u8; 16]> = if addr_bytes.contains(&b'.') {
+        inet_pton4(addr_bytes).map(|v4| {
+            let mut o = [0u8; 16];
+            o[..4].copy_from_slice(&v4);
+            o
+        })
+    } else {
+        inet_pton6(addr_bytes)
+    };
+    if let Some(a) = parsed {
+        rec[348..364].copy_from_slice(&a);
+    }
+    let tlen = s_time.iter().position(|&b| b == 0).unwrap_or(s_time.len());
+    let ts = &s_time[..tlen];
+    let sec = strtotime(ts) as i32;
+    let usec = strtousec(ts) as i32;
+    rec[340..344].copy_from_slice(&sec.to_le_bytes());
+    rec[344..348].copy_from_slice(&usec.to_le_bytes());
+    UndumpLine::Record(rec.to_vec())
 }
 
 /// Read and parse all complete records from a utmp-format file.
