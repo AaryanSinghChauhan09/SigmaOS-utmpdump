@@ -1,6 +1,6 @@
 ---
 name: sigmaos-utmpdump-maintenance
-description: Maintain SigmaOS-utmpdump (system): utmp binary dump/replay (util-linux utmpdump)
+description: "Maintain SigmaOS-utmpdump (system): utmp binary dump/replay (util-linux utmpdump)"
 ---
 
 # SigmaOS-utmpdump Maintenance & Parity Skill
