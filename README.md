@@ -10,7 +10,7 @@ records (`-r`).
 - **Engine:** utmpdump
 - **Tier:** 2
 - **Language:** Rust
-- **Provides:** utmpdump
+- **Provides:** `utmpdump`
 
 ## Usage
 
