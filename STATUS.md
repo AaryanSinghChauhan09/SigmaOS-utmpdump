@@ -15,7 +15,7 @@
 
 ## Contract
 
-- Provides:  utmpdump
+- Provides:  `utmpdump`
 - Depends on:  
 - Interconnect hook: `tools-sigmaos.sh`
 
