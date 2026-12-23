@@ -18,7 +18,7 @@ records (`-r`).
 utmpdump [options] [filename]
 ```
 
-Options (mirroring the reference `utmpdump`):
+Options:
 
 - `-f, --follow` — output appended data as the file grows
 - `-r, --reverse` — write back dumped data into utmp file
