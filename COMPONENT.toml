@@ -8,7 +8,7 @@ description = "utmp binary dump/replay (util-linux utmpdump)"
 upstream = []
 
 [contract]
-provides = ["utmpdump"]
+provides = ["sigmaos-utmpdump", "utmpdump"]
 depends_on = []
 
 [maturity]
