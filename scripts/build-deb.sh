@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: utmp binary dump/replay (util-linux utmpdump)
- utmp binary dump/replay (util-linux utmpdump)
+ SigmaOS component: utmp binary dump/replay (util-linux utmpdump)
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
