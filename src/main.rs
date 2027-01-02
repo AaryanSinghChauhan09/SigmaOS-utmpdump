@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! utmpdump — dump utmp(5) binary login records.
 
